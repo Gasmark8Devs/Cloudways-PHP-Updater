@@ -1,0 +1,14 @@
+{
+  "name": "cw-php-updater",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "test": "node --test",
+    "fake": "node fake-cloudways.mjs",
+    "demo": "node --env-file=.env.demo server.mjs"
+  }
+}

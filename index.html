@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Cloudways PHP versions</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d9dde3, #3a3f47); --muted: light-dark(#5b6470, #a3abb6); --warn: light-dark(#8a5200, #f0b45b); --bad: light-dark(#b3261e, #ff8a80); --good: light-dark(#1b6e3c, #7bd69b); }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 1150px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+  h2 { font-size: 1.1rem; margin: 2rem 0 .1rem; }
+  .bar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+  label { display: grid; gap: .2rem; font-size: .85rem; }
+  input, select, button { font: inherit; padding: .35rem .6rem; }
+  .muted { color: var(--muted); font-size: .85rem; margin: 0; }
+  .warn { color: var(--warn); } .bad { color: var(--bad); } .good { color: var(--good); }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; margin-top: .5rem; }
+  th, td { text-align: left; padding: .5rem .5rem .5rem 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+  th { font-size: .8rem; color: var(--muted); font-weight: 600; }
+  th:nth-child(3) { width: 21%; } th:nth-child(4) { width: 27%; }
+  .head { display: flex; justify-content: space-between; align-items: end; gap: 1rem; }
+  pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; border: 1px solid var(--line); padding: .6rem; }
+  .back:not([hidden]) { display: inline-block; margin-top: 1rem; }
+  td form { display: flex; gap: .4rem; }
+  dialog { max-width: 30rem; border: 1px solid var(--line); border-radius: 8px; }
+  dialog .bar { justify-content: end; margin-top: 1rem; }
+</style>
+<h1>Cloudways PHP versions</h1>
+<div class="bar">
+  <label><span id="q-label">Find an app or server</span> <input id="q" type="search"></label>
+  <label>PHP version <select id="ver"><option value="">All</option></select></label>
+  <button id="rescan">Rescan all</button>
+</div>
+<p id="status" role="status"></p>
+<details>
+  <summary>Activity log</summary>
+  <pre id="log" class="muted" tabindex="0"></pre>
+</details>
+<a id="back" class="back" href="#" hidden>← All servers</a>
+<main id="list"></main>
+
+<dialog id="dlg" aria-labelledby="dlg-title">
+  <form method="dialog">
+    <h2 id="dlg-title" style="margin-top:0"></h2>
+    <p id="dlg-site"></p>
+    <p id="dlg-queue"></p>
+    <p>PHP restarts for this app, so expect a few seconds of downtime. Take a backup first if the site matters.</p>
+    <div class="bar">
+      <button value="cancel">Cancel</button>
+      <button value="go" id="dlg-go"></button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+let data = { servers: [], apps: [], jobs: [] }, timer, order = '';
+const sections = new Map(); // server id -> { sig, node }
+const rows = new Map();  // app id -> { sig, tr }
+const picks = new Map(); // app id -> version chosen but not submitted
+
+// Text always goes in as text nodes, so app names can't inject markup.
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter(k => k != null));
+  return e;
+}
+async function api(path, body) {
+  const res = await fetch(path, body && { method: 'POST', body: JSON.stringify(body) });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error);
+  return json;
+}
+function say(text, cls = 'muted') { $('status').textContent = text; $('status').className = cls; }
+
+const key = a => a.php ?? 'Unknown';
+
+const elapsed = job => { const s = Math.max(0, Math.round((Date.now() - job.startedAt) / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+const active = serverId => data.jobs.filter(j => j.serverId === serverId && (j.state === 'running' || j.state === 'queued'));
+function ahead(job) {
+  const mine = active(job.serverId);
+  return mine.filter((j, i) => j.state === 'running' || i < mine.indexOf(job)).length;
+}
+
+function updateCell(a, s, job) {
+  if (job?.state === 'queued') {
+    const cancel = el('button', { ariaLabel: `Cancel the queued change for ${a.label}` }, 'Cancel');
+    cancel.onclick = async () => {
+      try { await api('/api/cancel', { appId: a.id }); } catch (e) { alert(e.message); }
+      refresh();
+    };
+    return el('td', {}, `Queued for ${job.to} `, cancel, el('p', { className: 'muted' }, `${ahead(job)} ahead on this server`));
+  }
+  if (job?.state === 'running') return el('td', {}, `Changing to ${job.to}… ${elapsed(job)}`,
+    el('p', { className: 'muted' }, `Cloudways: ${job.message}. Usually takes 3 to 5 minutes.`));
+  if (!a.php) return el('td');
+  const blocked = data.scanningId === s.id ? 'Rescanning this server…'
+    : s.status !== 'running' ? 'Server is not running'
+    : !s.multiPhp ? 'Server lacks per-app PHP support'
+    : !s.versions.length ? 'Available versions could not be read' : null;
+  if (blocked) return el('td', { className: 'muted' }, blocked);
+  const options = s.versions.filter(v => v !== a.php);
+  const select = el('select', { required: true, ariaLabel: `New PHP version for ${a.label}` },
+    el('option', { value: '' }, 'Choose'), ...options.map(v => el('option', {}, v)));
+  select.value = options.includes(picks.get(a.id)) ? picks.get(a.id) : '';
+  select.onchange = () => picks.set(a.id, select.value);
+  const form = el('form', {}, select, el('button', {}, 'Update'));
+  form.onsubmit = e => { e.preventDefault(); confirmUpdate(a, s, select.value); };
+  const td = el('td', {}, form);
+  if (job) td.append(el('p', { className: `muted ${job.state === 'completed' ? 'good' : 'bad'}` },
+    job.state === 'completed' ? `Changed ${job.from} to ${job.to}` : `Change to ${job.to} failed: ${job.message}`));
+  return td;
+}
+
+function row(a, s) {
+  const job = data.jobs.find(j => j.appId === a.id);
+  const sig = JSON.stringify([a, s, job, data.scanningId === s.id, job?.state === 'running' && elapsed(job), job?.state === 'queued' && ahead(job)]);
+  if (rows.get(a.id)?.sig === sig) return rows.get(a.id).tr;
+  const tr = el('tr', {},
+    el('td', {}, a.label, el('p', { className: 'muted' }, a.type + (a.staging ? ' · staging' : ''))),
+    el('td', {}, a.domain),
+    el('td', {}, a.php ? el('strong', {}, a.php) : el('span', { className: 'muted' }, 'Unknown'),
+      a.error ? el('p', { className: 'muted bad' }, a.error) : null),
+    updateCell(a, s, job));
+  rows.set(a.id, { sig, tr });
+  return tr;
+}
+
+const tally = apps => {
+  const counts = {};
+  for (const a of apps) counts[key(a)] = (counts[key(a)] ?? 0) + 1;
+  return counts;
+};
+
+// One line per server: the start page when nothing is being searched for.
+function overview() {
+  const lines = data.servers.map(s => {
+    const counts = tally(data.apps.filter(a => a.serverId === s.id)), jobs = active(s.id);
+    const running = jobs.filter(j => j.state === 'running').length, queued = jobs.length - running;
+    return [s.id, s.label, s.ip, s.error, Object.values(counts).reduce((x, y) => x + y, 0),
+      Object.keys(counts).sort().map(v => `${v} (${counts[v]})`).join(', '),
+      data.scanningId === s.id ? 'Scanning…' : [running && `${running} changing`, queued && `${queued} queued`].filter(Boolean).join(', ')
+        || (s.readAt ? '' : 'Not read yet')];
+  });
+  const now = JSON.stringify(lines);
+  if (now === order) return;
+  order = now;
+  $('list').replaceChildren(el('div', { className: 'scroll' }, el('table', {},
+    el('thead', {}, el('tr', {}, ...['Server', 'Apps', 'PHP versions', 'Changes'].map(h => el('th', { scope: 'col' }, h)))),
+    el('tbody', {}, ...lines.map(([id, label, ip, error, count, versions, doing]) => el('tr', {},
+      el('td', {}, el('a', { href: `#${id}` }, label), el('p', { className: 'muted' }, ip), error ? el('p', { className: 'muted bad' }, error) : null),
+      el('td', {}, String(count)), el('td', {}, versions), el('td', {}, doing)))))));
+}
+
+function render() {
+  const open = data.servers.find(s => s.id === location.hash.slice(1)); // the server being viewed, if any
+  const scope = open ? data.apps.filter(a => a.serverId === open.id) : data.apps;
+  $('back').hidden = !open;
+  $('q-label').textContent = open ? 'Find an app on this server' : 'Find an app or server';
+  const counts = tally(scope);
+  const options = [['', `All (${scope.length})`], ...Object.keys(counts).sort().map(v => [v, `${v} (${counts[v]})`])];
+  if ($('ver').dataset.sig !== String(options)) {
+    const was = $('ver').value;
+    $('ver').replaceChildren(...options.map(([value, text]) => el('option', { value }, text)));
+    $('ver').value = was in counts ? was : '';
+    $('ver').dataset.sig = String(options);
+  }
+  const q = $('q').value.trim().toLowerCase(), ver = $('ver').value;
+  if (!open && !q && !ver) return overview();
+  const groups = (open ? [open] : data.servers).map(s => [s, data.apps.filter(a => a.serverId === s.id && (!ver || key(a) === ver)
+    && `${a.label} ${a.domain} ${s.label}`.toLowerCase().includes(q))]).filter(([, apps]) => apps.length || (!q && !ver));
+
+  const nodes = groups.map(([s, apps]) => section(s, apps, !open));
+  const now = 'apps:' + groups.map(([s]) => s.id).join();
+  if (now === order) return;
+  order = now;
+  $('list').replaceChildren(...nodes);
+  if (!groups.length && data.servers.length) $('list').append(el('p', {}, 'Nothing matches those filters.'));
+}
+
+// Swap only what changed, so open menus and focus survive polling.
+function section(s, apps, link) {
+  const busy = data.scanningId === s.id;
+  const sig = JSON.stringify([s, apps.map(a => a.id), busy, !!data.scanningId, link]);
+  const old = sections.get(s.id);
+  if (old?.sig === sig) {
+    for (const a of apps) {
+      const was = rows.get(a.id).tr, tr = row(a, s);
+      if (tr !== was) was.replaceWith(tr);
+    }
+    return old.node;
+  }
+  const button = el('button', { disabled: !!data.scanningId, ariaLabel: `Rescan ${s.label}` }, busy ? 'Scanning…' : 'Rescan');
+  button.onclick = () => rescan(s.id);
+  const facts = [s.ip, s.status, s.platform, s.php && `server default PHP ${s.php}`, s.readAt && `read ${new Date(s.readAt).toLocaleString()}`];
+  const node = el('section', {},
+    el('div', { className: 'head' }, el('div', {}, el('h2', {}, link ? el('a', { href: `#${s.id}` }, s.label) : s.label), el('p', { className: 'muted' }, facts.filter(Boolean).join(' · '))), button),
+    s.error ? el('p', { className: 'bad' }, `Could not read everything on this server. ${s.error}`) : null,
+    apps.length ? el('div', { className: 'scroll' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...['App', 'Domain', 'PHP', 'Change to'].map(h => el('th', { scope: 'col' }, h)))),
+      el('tbody', {}, ...apps.map(a => row(a, s))))) : el('p', { className: 'muted' }, s.readAt ? 'No apps on this server.' : 'Not read yet.'));
+  old?.node.replaceWith(node);
+  sections.set(s.id, { sig, node });
+  return node;
+}
+
+function confirmUpdate(a, s, to) {
+  $('dlg-title').textContent = `Change ${a.label} from PHP ${a.php} to ${to}?`;
+  $('dlg-site').textContent = `${a.domain} on ${s.label}`;
+  const waiting = active(s.id).length;
+  $('dlg-queue').textContent = waiting ? `It will wait for ${waiting} other change${waiting > 1 ? 's' : ''} on this server, then start by itself. Keep the app running until then.` : '';
+  $('dlg-queue').hidden = !waiting;
+  $('dlg-go').textContent = `Change to PHP ${to}`;
+  $('dlg').returnValue = '';
+  $('dlg').onclose = async () => {
+    if ($('dlg').returnValue !== 'go') return;
+    try { await api('/api/update', { appId: a.id, to }); picks.delete(a.id); }
+    catch (e) { alert(e.message); }
+    refresh();
+  };
+  $('dlg').showModal();
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  let again = true;
+  try {
+    data = await api('/api/state');
+    render();
+    const text = data.activity.toReversed().join('\n');
+    if ($('log').textContent !== text) $('log').textContent = text;
+    const unknown = data.apps.filter(a => !a.php).length;
+    if (data.scanError) say(`Scan failed. ${data.scanError}`, 'bad');
+    else if (data.scanningId) say(data.scanLeft ? `Scanning: ${data.scanLeft} server${data.scanLeft > 1 ? 's' : ''} to go. Cloudways limits this to about 90 apps a minute.` : 'Getting the server list…');
+    else say(`${data.apps.length} apps on ${data.servers.length} servers.` + (unknown ? ` ${unknown} could not be read.` : ''));
+    $('rescan').disabled = !!data.scanningId;
+    again = data.scanningId || data.jobs.some(j => j.state === 'running' || j.state === 'queued');
+  } catch { say('Lost contact with the local app. Is it still running?', 'bad'); }
+  if (again) timer = setTimeout(refresh, 2000);
+}
+async function rescan(serverId) {
+  $('rescan').disabled = true;
+  try { await api('/api/scan', { serverId }); } catch (e) { return say(e.message, 'bad'); }
+  refresh();
+}
+$('q').oninput = $('ver').onchange = render;
+$('rescan').onclick = () => rescan();
+onhashchange = () => { $('q').value = $('ver').value = ''; render(); scrollTo(0, 0); };
+refresh();
+</script>
+</html>

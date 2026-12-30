@@ -1,0 +1,8 @@
+# Token
+.env
+# Client data written by the app
+cache.json*
+changes.jsonl
+demo-cache.json*
+demo-changes.jsonl
+node_modules/
